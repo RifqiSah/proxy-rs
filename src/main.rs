@@ -43,6 +43,9 @@ static DEFAULT_PROXY_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
     "honkaiimpact3.com".to_string(),
     "zenlesszonezero.com".to_string(),
     "yuanshen.com:12401".to_string(),
+    "kurogame.com".to_string(),
+    "kurogame.net".to_string(),
+    "aki-game.net".to_string(),
   ])
 });
 
@@ -161,6 +164,7 @@ impl HttpHandler for ProxyHandler {
         }
 
         // Create new URI.
+        /*
         let server_addr = match SERVER.lock() {
           Ok(addr) => addr.clone(),
           Err(e) => {
@@ -193,6 +197,10 @@ impl HttpHandler for ProxyHandler {
 
         // Set request URI to the new one.
         *req.uri_mut() = new_uri;
+        */
+
+        tracing::info!("");
+        *req.uri_mut() = Uri::from_str(format!("{}", original_uri).as_str()).unwrap();
       }
     }
 
@@ -663,12 +671,35 @@ pub fn force_stop_proxy() -> Result<String, String> {
   }
 }
 
+#[cfg(windows)]
+fn enable_ansi_support() {
+  use windows::Win32::System::Console::{
+    GetStdHandle, GetConsoleMode, SetConsoleMode,
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
+  };
+  use windows::Win32::Foundation::HANDLE;
+  use windows::Win32::System::Console::CONSOLE_MODE;
+
+  unsafe {
+    let handle: HANDLE = GetStdHandle(STD_OUTPUT_HANDLE).unwrap();
+    let mut mode: CONSOLE_MODE = CONSOLE_MODE(0);
+    if GetConsoleMode(handle, &mut mode).is_ok() {
+      let _ = SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+  }
+}
+
+#[cfg(not(windows))]
+fn enable_ansi_support() {}
+
 #[tokio::main]
 async fn main() {
+  enable_ansi_support();
+
   tracing_subscriber::fmt()
     .with_file(false)
     .with_target(false)
-    .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NONE)
+    .with_ansi(true)
     .init();
 
   let _ = start_proxy();
