@@ -46,12 +46,26 @@ static DEFAULT_PROXY_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
     "kurogame.com".to_string(),
     "kurogame.net".to_string(),
     "aki-game.net".to_string(),
+    "aki-game2.net".to_string(),
   ])
 });
 
 static DEFAULT_BLOCKED_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
   Mutex::new(vec![
     "log".to_string(),
+    "log-upload-os.hoyoverse.com".to_string(),
+    "overseauspider.yuanshen.com".to_string(),
+    "sg-public-data-api.hoyoverse.com".to_string(),
+    "dump.gamesafe.qq.com".to_string(),
+    // GI
+    "apm-log-upload-os.hoyoverse.com".to_string(),
+    "ys-log-upload-os.hoyoverse.com".to_string(),
+    // HSR
+    "hkrpg-log-upload-os.hoyoverse.com".to_string(),
+    // ZZZ
+    "zzz-log-upload-os.hoyoverse.com".to_string(),
+    // Wuwa
+    "pc.crashsight.wetest.net".to_string(),
   ])
 });
 
@@ -328,6 +342,7 @@ pub fn connect_to_proxy(proxy_port: u16) -> Result<(), String> {
   } else {
     tracing::info!("Connected to the proxy.");
   }
+
   Ok(())
 }
 
@@ -516,6 +531,12 @@ pub fn start_proxy() -> Result<String, String> {
   tracing::info!("Proxy starting with the following domains:");
   for (index, domain) in domains_to_use.iter().enumerate() {
     tracing::info!("  {}. {}", index + 1, domain);
+  }
+
+  // Blocked domains
+  tracing::info!("Blocked domains:");
+  if let Ok(blocked_domains) = DEFAULT_BLOCKED_DOMAINS.lock() {
+    tracing::info!("Blocked domains ({} total)", blocked_domains.len())
   }
 
   let runtime = Runtime::new().map_err(|e| format!("Failed to create runtime: {}", e))?;
