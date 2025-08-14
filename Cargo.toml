@@ -22,6 +22,7 @@ chrono = { version = "0.4", features = ["serde"] }
 
 registry = "1.2"
 windows = { version = "0.56", features = ["Win32_System_Console", "Win32_Foundation"] }
+tracing-appender = "0.2.3"
 
 # regex = "1.0"
 # time = "0.3"

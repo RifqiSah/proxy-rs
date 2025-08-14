@@ -2,6 +2,11 @@ use chrono::{Utc, Datelike};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
+use tracing::level_filters::LevelFilter;
+use tracing_appender::rolling;
+use tracing_subscriber::{fmt, Layer};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::{path::PathBuf, str::FromStr, sync::Mutex};
@@ -41,8 +46,11 @@ static DEFAULT_PROXY_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
     "bhsr.com".to_string(),
     "bh3.com".to_string(),
     "honkaiimpact3.com".to_string(),
+    "mob.com".to_string(),
     "zenlesszonezero.com".to_string(),
     "yuanshen.com:12401".to_string(),
+    "juequling.com".to_string(),
+    "hyg.com".to_string(),
     "kurogame.com".to_string(),
     "kurogame.net".to_string(),
     "aki-game.net".to_string(),
@@ -52,20 +60,36 @@ static DEFAULT_PROXY_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
 
 static DEFAULT_BLOCKED_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
   Mutex::new(vec![
-    "log".to_string(),
-    "log-upload-os.hoyoverse.com".to_string(),
-    "overseauspider.yuanshen.com".to_string(),
-    "sg-public-data-api.hoyoverse.com".to_string(),
-    "dump.gamesafe.qq.com".to_string(),
-    // GI
-    "apm-log-upload-os.hoyoverse.com".to_string(),
-    "ys-log-upload-os.hoyoverse.com".to_string(),
-    // HSR
-    "hkrpg-log-upload-os.hoyoverse.com".to_string(),
-    // ZZZ
-    "zzz-log-upload-os.hoyoverse.com".to_string(),
+    // "log".to_string(),
+    // "minor-api-os.hoyoverse.com".to_string(),
+
+    // "log-upload-os.hoyoverse.com".to_string(),
+    // "overseauspider.yuanshen.com".to_string(),
+    // "sg-public-data-api.hoyoverse.com".to_string(),
+    // "dump.gamesafe.qq.com".to_string(),
+    // // GI
+    // "apm-log-upload-os.hoyoverse.com".to_string(),
+    // "ys-log-upload-os.hoyoverse.com".to_string(),
+    // // HSR
+    // "hkrpg-log-upload-os.hoyoverse.com".to_string(),
+    // // ZZZ
+    // "zzz-log-upload-os.hoyoverse.com".to_string(),
     // Wuwa
     "pc.crashsight.wetest.net".to_string(),
+  ])
+});
+
+static DEFAULT_BLOCKED_URLS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
+  Mutex::new(vec![
+    "/sdk/upload".to_string(),
+    "/sdk/dataUpload".to_string(),
+    "/common/h5log/log/batch".to_string(),
+    "/crash/dataUpload".to_string(),
+    "/crashdump/dataUpload".to_string(),
+    "/client/event/dataUpload".to_string(),
+    "/log".to_string(),
+    "/asm/dataUpload".to_string(),
+    "/sophon/dataUpload".to_string()
   ])
 });
 
@@ -115,10 +139,24 @@ fn should_intercept_uri(uri: &str) -> bool {
   false
 }
 
-fn should_blocked_uri(uri: &str) -> bool {
+fn should_blocked_domains(uri: &str) -> bool {
    if let Ok(blocked_domains) = DEFAULT_BLOCKED_DOMAINS.lock() {
     if !blocked_domains.is_empty() {
       for domain in blocked_domains.iter() {
+        if uri.contains(domain) {
+          return true;
+        }
+      }
+    }
+  }
+
+  false
+}
+
+fn should_blocked_url(uri: &str) -> bool {
+   if let Ok(blocked_urls) = DEFAULT_BLOCKED_URLS.lock() {
+    if !blocked_urls.is_empty() {
+      for domain in blocked_urls.iter() {
         if uri.contains(domain) {
           return true;
         }
@@ -166,7 +204,7 @@ impl HttpHandler for ProxyHandler {
         let original_uri = req.uri().to_string();
 
         // check if blocked
-        if should_blocked_uri(&original_uri) {
+        if should_blocked_domains(&original_uri) || should_blocked_url(&original_uri) {
           let error_response = Response::builder()
             .status(StatusCode::INTERNAL_SERVER_ERROR)
             .body(Body::empty())
@@ -533,11 +571,11 @@ pub fn start_proxy() -> Result<String, String> {
     tracing::info!("  {}. {}", index + 1, domain);
   }
 
-  // Blocked domains
-  tracing::info!("Blocked domains:");
-  if let Ok(blocked_domains) = DEFAULT_BLOCKED_DOMAINS.lock() {
-    tracing::info!("Blocked domains ({} total)", blocked_domains.len())
-  }
+  // // Blocked domains
+  // tracing::info!("Blocked domains:");
+  // if let Ok(blocked_domains) = DEFAULT_BLOCKED_DOMAINS.lock() {
+  //   tracing::info!("Blocked domains ({} total)", blocked_domains.len())
+  // }
 
   let runtime = Runtime::new().map_err(|e| format!("Failed to create runtime: {}", e))?;
   let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -717,14 +755,32 @@ fn enable_ansi_support() {}
 async fn main() {
   enable_ansi_support();
 
-  tracing_subscriber::fmt()
+  let file_appender = rolling::daily("logs", "app.log");
+  let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+
+  let file_layer = fmt::layer()
+    .with_file(false)
+    .with_target(false)
+    .with_ansi(false)
+    .with_writer(non_blocking)
+    .with_filter(LevelFilter::INFO);
+
+  let console_layer = fmt::layer()
     .with_file(false)
     .with_target(false)
     .with_ansi(true)
+    .with_writer(std::io::stdout)
+    .with_filter(LevelFilter::INFO);
+
+  tracing_subscriber::registry()
+    .with(console_layer)
+    .with(file_layer)
     .init();
 
   let _ = start_proxy();
 
   tokio::signal::ctrl_c().await.unwrap();
   let _ = stop_proxy();
+
+  std::mem::forget(guard);
 }
