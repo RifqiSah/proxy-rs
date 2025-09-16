@@ -32,7 +32,7 @@ async fn main() {
   let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
   let env_filter = EnvFilter::try_from_default_env()
-    .unwrap_or_else(|_| EnvFilter::new("proxy_rs=info,hudsucker=warn"));
+    .unwrap_or_else(|_| EnvFilter::new("proxy_rs=debug,hudsucker=warn"));
 
   let file_layer = fmt::layer()
     // .with_file(false)

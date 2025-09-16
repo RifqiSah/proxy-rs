@@ -197,6 +197,7 @@ impl HttpHandler for ProxyHandler {
           }
         };
 
+        let original_header = req.headers();
         let original_uri = req.uri().to_string();
 
         // check if blocked
@@ -206,7 +207,7 @@ impl HttpHandler for ProxyHandler {
             .body(Body::empty())
             .unwrap();
 
-          tracing::error!("Blocked! {}", original_uri);
+          tracing::error!("Blocked! {} {:?}", original_uri, original_header);
 
           return error_response.into();
         }
@@ -247,7 +248,7 @@ impl HttpHandler for ProxyHandler {
         *req.uri_mut() = new_uri;
         */
 
-        tracing::info!("{}", original_uri);
+        tracing::info!("{} {:?}", original_uri, original_header);
         *req.uri_mut() = Uri::from_str(format!("{}", original_uri).as_str()).unwrap();
       }
     }
