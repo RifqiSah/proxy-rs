@@ -5,7 +5,6 @@ use tracing::instrument;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::{path::PathBuf, str::FromStr, sync::Mutex};
-use tokio::runtime::Runtime;
 
 use hudsucker::{
   async_trait::async_trait,
@@ -26,8 +25,10 @@ use rustls_pemfile as pemfile;
 
 use registry::{Data, Hive, Security};
 
+use crate::response::handle_zzz;
+
 static DATA_PATH: &str = "./data";
-static SERVER: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new("https://api.rifqisah.com".to_string()));
+static SERVER: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new("http://127.0.0.1:10100".to_string()));
 
 static PROXY_STATE: Lazy<Mutex<Option<ProxyHandle>>> = Lazy::new(|| Mutex::new(None));
 static PROXY_PORT: Lazy<Mutex<u16>> = Lazy::new(|| Mutex::new(8080));
@@ -101,12 +102,15 @@ pub struct ProxyLogEntry {
 }
 
 struct ProxyHandle {
-  _runtime: Runtime,
   shutdown_tx: tokio::sync::oneshot::Sender<()>,
+  join_handle: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Clone)]
 struct ProxyHandler;
+
+#[derive(Clone)]
+struct ProxyHandler2;
 
 fn log_proxy_redirection(original_url: String, redirected_url: String) {
   let timestamp = Utc::now().format("%H:%M:%S").to_string();
@@ -184,6 +188,35 @@ impl HttpHandler for ProxyHandler {
         // Respond to CONNECT
         *res.body()
       } else {
+        let original_header = req.headers();
+        let original_uri = req.uri().to_string();
+
+        // check if blocked
+        if should_blocked_domains(&original_uri) || should_blocked_url(&original_uri) {
+          tracing::error!("Blocked! {} {:?}", original_uri, original_header);
+
+          let error_response = Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::empty())
+            .unwrap();
+
+          return error_response.into();
+        }
+
+        // =====
+        // Custom response handling
+        // =====
+
+        if uri.contains("globaldp-prod-os01.zenlesszonezero.com") || uri.contains("globaldp-prod-os02.zenlesszonezero.com") {
+          let response = handle_zzz(uri);
+          return response.into();
+        }
+        
+        // =====
+        // URL Redirect below
+        // =====
+
+        /*
         let uri_path_and_query = match req.uri().path_and_query() {
           Some(pq) => pq.as_str(),
           _none => {
@@ -197,23 +230,7 @@ impl HttpHandler for ProxyHandler {
           }
         };
 
-        let original_header = req.headers();
-        let original_uri = req.uri().to_string();
-
-        // check if blocked
-        if should_blocked_domains(&original_uri) || should_blocked_url(&original_uri) {
-          let error_response = Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Body::empty())
-            .unwrap();
-
-          tracing::error!("Blocked! {} {:?}", original_uri, original_header);
-
-          return error_response.into();
-        }
-
         // Create new URI.
-        /*
         let server_addr = match SERVER.lock() {
           Ok(addr) => addr.clone(),
           Err(e) => {
@@ -241,10 +258,7 @@ impl HttpHandler for ProxyHandler {
           }
         };
 
-        // Log the proxy redirection
-        log_proxy_redirection(original_uri, new_uri.to_string());
-
-        // Set request URI to the new one.
+        tracing::info!("REDIRECT! {} {}", original_uri, new_uri.to_string());
         *req.uri_mut() = new_uri;
         */
 
@@ -335,6 +349,7 @@ pub async fn create_proxy_internal(
     .with_rustls_client()
     .with_ca(authority)
     .with_http_handler(ProxyHandler)
+    // .with_http_handler(ProxyHandler2)
     .build();
 
   // Start the proxy.
@@ -530,12 +545,12 @@ pub fn find_available_port() -> Result<u16, String> {
   Err("No available port found in range 8080-8999".to_string())
 }
 
-pub fn start_proxy_with_port(port: u16) -> Result<String, String> {
+pub async fn start_proxy_with_port(port: u16) -> Result<String, String> {
   set_proxy_port(port)?;
-  start_proxy()
+  start_proxy().await
 }
 
-pub fn start_proxy() -> Result<String, String> {
+pub async fn start_proxy() -> Result<String, String> {
   let mut state = PROXY_STATE
     .lock()
     .map_err(|e| format!("Failed to lock proxy state: {}", e))?;
@@ -543,6 +558,8 @@ pub fn start_proxy() -> Result<String, String> {
   // If proxy is already running, stop it first
   if let Some(handle) = state.take() {
     let _ = handle.shutdown_tx.send(());
+    let _ = handle.join_handle.await;
+
     disconnect_from_proxy();
   }
 
@@ -574,7 +591,6 @@ pub fn start_proxy() -> Result<String, String> {
   //   tracing::info!("Blocked domains ({} total)", blocked_domains.len())
   // }
 
-  let runtime = Runtime::new().map_err(|e| format!("Failed to create runtime: {}", e))?;
   let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
   let data_path = DATA_PATH;
@@ -590,13 +606,15 @@ pub fn start_proxy() -> Result<String, String> {
     }
   };
 
-  runtime.spawn(create_proxy_internal(proxy_port, cert_path, shutdown_rx));
-
-  *state = Some(ProxyHandle {
-    _runtime: runtime,
-    shutdown_tx,
+  let join_handle = tokio::spawn(async move {
+    let _ = create_proxy_internal(proxy_port, cert_path, shutdown_rx).await;
   });
 
+  *state = Some(ProxyHandle {
+    shutdown_tx,
+    join_handle,
+  });
+  
   // Re-establish proxy connection after starting
   if let Err(e) = connect_to_proxy(proxy_port) {
     tracing::error!("⚠️ Failed to connect to proxy: {}", e);
@@ -605,13 +623,19 @@ pub fn start_proxy() -> Result<String, String> {
   Ok(format!("Proxy started successfully on port {} with {} domains configured", proxy_port, domains_to_use.len()))
 }
 
-pub fn stop_proxy() -> Result<String, String> {
-  let mut state = PROXY_STATE
-    .lock()
-    .map_err(|e| format!("Failed to lock proxy state: {}", e))?;
+pub async fn stop_proxy() -> Result<String, String> {
+  let handle = {
+    let mut state = PROXY_STATE
+      .lock()
+      .map_err(|e| format!("Failed to lock proxy state: {}", e))?;
 
-  if let Some(handle) = state.take() {
+    state.take()
+  };
+  
+  if let Some(handle) = handle {
     let _ = handle.shutdown_tx.send(());
+    let _ = handle.join_handle.await;
+    
     disconnect_from_proxy();
     Ok("Proxy stopped successfully".to_string())
   } else {
@@ -639,9 +663,9 @@ pub fn get_proxy_domains() -> Result<Vec<String>, String> {
 
 pub fn get_user_proxy_domains() -> Result<Vec<String>, String> {
   USER_PROXY_DOMAINS
-      .lock()
-      .map(|domains| domains.clone())
-      .map_err(|e| format!("Failed to get user proxy domains: {}", e))
+    .lock()
+    .map(|domains| domains.clone())
+    .map_err(|e| format!("Failed to get user proxy domains: {}", e))
 }
 
 pub fn get_all_proxy_domains() -> Result<Vec<String>, String> {
@@ -667,10 +691,10 @@ pub fn get_active_proxy_domains() -> Result<Vec<String>, String> {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProxyStatus {
-    pub is_running: bool,
-    pub port: u16,
-    pub active_domains: Vec<String>,
-    pub domains_count: usize,
+  pub is_running: bool,
+  pub port: u16,
+  pub active_domains: Vec<String>,
+  pub domains_count: usize,
 }
 
 pub fn get_proxy_status_with_domains() -> Result<ProxyStatus, String> {
@@ -681,6 +705,7 @@ pub fn get_proxy_status_with_domains() -> Result<ProxyStatus, String> {
       return Err(format!("Failed to lock PROXY_PORT: {}", e));
     }
   };
+
   let active_domains = match USER_PROXY_DOMAINS.lock() {
     Ok(domains) => domains.clone(),
     Err(e) => {
@@ -688,6 +713,7 @@ pub fn get_proxy_status_with_domains() -> Result<ProxyStatus, String> {
       Vec::new()
     }
   };
+  
   let domains_count = active_domains.len();
 
   Ok(ProxyStatus {

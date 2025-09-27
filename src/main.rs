@@ -1,4 +1,6 @@
 mod proxy;
+mod response;
+mod http_server;
 
 use tracing_appender::rolling;
 use tracing_subscriber::{fmt, layer::SubscriberExt as _, util::SubscriberInitExt as _, EnvFilter};
@@ -54,10 +56,13 @@ async fn main() {
     .with(file_layer)
     .init();
 
-  let _ = proxy::start_proxy();
+  let _ = proxy::start_proxy().await;
+  let _ = http_server::start_webserver().await;
 
   tokio::signal::ctrl_c().await.unwrap();
-  let _ = proxy::stop_proxy();
+
+  let _ = proxy::stop_proxy().await;
+  let _ = http_server::stop_webserver().await;
 
   std::mem::forget(guard);
 }
