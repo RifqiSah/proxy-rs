@@ -1,7 +1,9 @@
+#![allow(unused)]
+
 use hudsucker::hyper::{Body, Response, StatusCode};
 use serde_json::json;
 
-pub fn handle_zzz(uri: String) -> Response<Body> {
+pub fn handle_zzz(method: &str, uri: String) -> Response<Body> {
   let body = json!({
     "retcode": 0,
     "region_list": [
@@ -19,7 +21,7 @@ pub fn handle_zzz(uri: String) -> Response<Body> {
     ],
   });
 
-  tracing::warn!("INTERCEPT! {} with custom response {}", uri, body.to_string());
+  tracing::warn!("INTERCEPT! {} {} with custom response {}", method, uri, body.to_string());
 
   let builder = Response::builder()
     .header("Content-Type", "application/json")

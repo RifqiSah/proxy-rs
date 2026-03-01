@@ -1,3 +1,5 @@
+#![allow(unused)]
+
 use hudsucker::hyper::{Body, Request, Response, Server, Method};
 use hudsucker::hyper::service::{make_service_fn, service_fn};
 use once_cell::sync::Lazy;

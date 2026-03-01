@@ -1,6 +1,5 @@
 use chrono::{Utc, Datelike};
 use once_cell::sync::Lazy;
-use serde::{Deserialize, Serialize};
 use tracing::instrument;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -25,16 +24,15 @@ use rustls_pemfile as pemfile;
 
 use registry::{Data, Hive, Security};
 
-use crate::response::handle_zzz;
-
 static DATA_PATH: &str = "./data";
-static SERVER: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new("http://127.0.0.1:10100".to_string()));
 
 static PROXY_STATE: Lazy<Mutex<Option<ProxyHandle>>> = Lazy::new(|| Mutex::new(None));
 static PROXY_PORT: Lazy<Mutex<u16>> = Lazy::new(|| Mutex::new(8080));
 
 static DEFAULT_PROXY_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
   Mutex::new(vec![
+    ".json".to_string(),
+    
     "hoyoverse.com".to_string(),
     "mihoyo.com".to_string(),
     "yuanshen.com".to_string(),
@@ -51,27 +49,9 @@ static DEFAULT_PROXY_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
     "kurogame.net".to_string(),
     "aki-game.net".to_string(),
     "aki-game2.net".to_string(),
-  ])
-});
-
-static DEFAULT_BLOCKED_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
-  Mutex::new(vec![
-    // "log".to_string(),
-    // "minor-api-os.hoyoverse.com".to_string(),
-
-    // "log-upload-os.hoyoverse.com".to_string(),
-    // "overseauspider.yuanshen.com".to_string(),
-    // "sg-public-data-api.hoyoverse.com".to_string(),
-    // "dump.gamesafe.qq.com".to_string(),
-    // // GI
-    // "apm-log-upload-os.hoyoverse.com".to_string(),
-    // "ys-log-upload-os.hoyoverse.com".to_string(),
-    // // HSR
-    // "hkrpg-log-upload-os.hoyoverse.com".to_string(),
-    // // ZZZ
-    // "zzz-log-upload-os.hoyoverse.com".to_string(),
-    // Wuwa
-    "pc.crashsight.wetest.net".to_string(),
+    "hg-cdn.com".to_string(),
+    "gryphline.com".to_string(),
+    "dna-panstudio.com".to_string(),
   ])
 });
 
@@ -85,21 +65,11 @@ static DEFAULT_BLOCKED_URLS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
     "/client/event/dataUpload".to_string(),
     "/log/".to_string(),
     "/h5log/".to_string(),
+    "/h5/upload".to_string(),
     "/asm/dataUpload".to_string(),
     "/sophon/dataUpload".to_string()
   ])
 });
-
-static USER_PROXY_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
-  Mutex::new(Vec::new())
-});
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct ProxyLogEntry {
-  pub timestamp: String,
-  pub original_url: String,
-  pub redirected_url: String,
-}
 
 struct ProxyHandle {
   shutdown_tx: tokio::sync::oneshot::Sender<()>,
@@ -109,24 +79,9 @@ struct ProxyHandle {
 #[derive(Clone)]
 struct ProxyHandler;
 
-#[derive(Clone)]
-struct ProxyHandler2;
-
-fn log_proxy_redirection(original_url: String, redirected_url: String) {
-  let timestamp = Utc::now().format("%H:%M:%S").to_string();
-  let _log_entry = ProxyLogEntry {
-    timestamp,
-    original_url,
-    redirected_url,
-  };
-
-  tracing::info!("");
-}
-
 // Helper function to check if URI should be intercepted based on domain list
 fn should_intercept_uri(uri: &str) -> bool {
-  // Only use user-configured domains for interception
-  if let Ok(user_domains) = USER_PROXY_DOMAINS.lock() {
+  if let Ok(user_domains) = DEFAULT_PROXY_DOMAINS.lock() {
     if !user_domains.is_empty() {
       for domain in user_domains.iter() {
         if uri.contains(domain) {
@@ -139,20 +94,7 @@ fn should_intercept_uri(uri: &str) -> bool {
   false
 }
 
-fn should_blocked_domains(uri: &str) -> bool {
-   if let Ok(blocked_domains) = DEFAULT_BLOCKED_DOMAINS.lock() {
-    if !blocked_domains.is_empty() {
-      for domain in blocked_domains.iter() {
-        if uri.contains(domain) {
-          return true;
-        }
-      }
-    }
-  }
-
-  false
-}
-
+// Helper function to check if url is blocked or not
 fn should_blocked_url(uri: &str) -> bool {
    if let Ok(blocked_urls) = DEFAULT_BLOCKED_URLS.lock() {
     if !blocked_urls.is_empty() {
@@ -175,11 +117,12 @@ impl HttpHandler for ProxyHandler {
     _ctx: &HttpContext,
     mut req: Request<Body>,
   ) -> RequestOrResponse {
-    let uri = req.uri().to_string();
-
-    if should_intercept_uri(&uri) {
+    let method = req.method().as_str();
+    let original_uri = req.uri().to_string();
+    
+    if should_intercept_uri(&original_uri) {
       // Handle CONNECTs
-      if req.method().as_str() == "CONNECT" {
+      if method == "CONNECT" {
         let builder = Response::builder()
           .header("DecryptEndpoint", "Created")
           .status(StatusCode::OK);
@@ -189,11 +132,10 @@ impl HttpHandler for ProxyHandler {
         *res.body()
       } else {
         let original_header = req.headers();
-        let original_uri = req.uri().to_string();
 
         // check if blocked
-        if should_blocked_domains(&original_uri) || should_blocked_url(&original_uri) {
-          tracing::error!("Blocked! {} {:?}", original_uri, original_header);
+        if should_blocked_url(&original_uri) {
+          tracing::error!("BLOCKED! {} {} {:?}", method, original_uri, original_header);
 
           let error_response = Response::builder()
             .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -207,10 +149,9 @@ impl HttpHandler for ProxyHandler {
         // Custom response handling
         // =====
 
-        if uri.contains("globaldp-prod-os01.zenlesszonezero.com") || uri.contains("globaldp-prod-os02.zenlesszonezero.com") {
-          let response = handle_zzz(uri);
-          return response.into();
-        }
+        // if original_uri.contains("globaldp-prod-os01.zenlesszonezero.com") || original_uri.contains("globaldp-prod-os02.zenlesszonezero.com") {
+        //   return crate::response::handle_zzz(method, original_uri).into();
+        // }
         
         // =====
         // URL Redirect below
@@ -262,7 +203,7 @@ impl HttpHandler for ProxyHandler {
         *req.uri_mut() = new_uri;
         */
 
-        tracing::info!("{} {:?}", original_uri, original_header);
+        tracing::info!("{} {} {:?}", method, original_uri, original_header);
         *req.uri_mut() = Uri::from_str(format!("{}", original_uri).as_str()).unwrap();
       }
     }
@@ -301,10 +242,11 @@ pub async fn create_proxy_internal(
 
   // Get the certificate and private key.
   let mut private_key_bytes: &[u8] = &match fs::read(&pk_path) {
-    // Try regenerating the CA stuff and read it again. If that doesn't work, quit.
     Ok(b) => b,
     Err(e) => {
+      // Try regenerating the CA stuff and read it again. If that doesn't work, quit.
       tracing::warn!("Encountered {}. Regenerating CA cert and retrying...", e);
+
       let data_path = DATA_PATH;
       generate_ca_files(&PathBuf::from(data_path));
 
@@ -313,10 +255,11 @@ pub async fn create_proxy_internal(
   };
 
   let mut ca_cert_bytes: &[u8] = &match fs::read(&ca_path) {
-    // Try regenerating the CA stuff and read it again. If that doesn't work, quit.
     Ok(b) => b,
     Err(e) => {
+      // Try regenerating the CA stuff and read it again. If that doesn't work, quit.
       tracing::warn!("Encountered {}. Regenerating CA cert and retrying...", e);
+
       let data_path = DATA_PATH;
       generate_ca_files(&PathBuf::from(data_path));
 
@@ -349,7 +292,6 @@ pub async fn create_proxy_internal(
     .with_rustls_client()
     .with_ca(authority)
     .with_http_handler(ProxyHandler)
-    // .with_http_handler(ProxyHandler2)
     .build();
 
   // Start the proxy.
@@ -386,7 +328,7 @@ pub fn connect_to_proxy(proxy_port: u16) -> Result<(), String> {
   }
 
   // Display the proxy domains being used
-  if let Ok(user_domains) = USER_PROXY_DOMAINS.lock() {
+  if let Ok(user_domains) = DEFAULT_PROXY_DOMAINS.lock() {
     tracing::info!("Connected to the proxy on port {}.", proxy_port);
     tracing::info!("Active proxy domains ({} total):", user_domains.len());
   } else {
@@ -497,59 +439,6 @@ pub fn install_ca_files(cert_path: &Path) {
   tracing::info!("Installed certificate: {}", cert_path.to_string_lossy());
 }
 
-pub fn get_proxy_addr() -> Result<String, String> {
-  SERVER
-    .lock()
-    .map(|addr| addr.clone())
-    .map_err(|e| format!("Failed to get proxy address: {}", e))
-}
-
-pub fn set_proxy_addr(addr: String) -> Result<String, String> {
-  SERVER
-    .lock()
-    .map(|mut server| {
-      *server = addr.clone();
-      format!("Proxy address set to: {}", addr)
-    })
-    .map_err(|e| format!("Failed to set proxy address: {}", e))
-}
-
-pub fn get_proxy_port() -> Result<u16, String> {
-  PROXY_PORT
-    .lock()
-    .map(|port| *port)
-    .map_err(|e| format!("Failed to get proxy port: {}", e))
-}
-
-pub fn set_proxy_port(port: u16) -> Result<String, String> {
-  PROXY_PORT
-    .lock()
-    .map(|mut proxy_port| {
-      *proxy_port = port;
-      format!("Proxy port set to: {}", port)
-    })
-    .map_err(|e| format!("Failed to set proxy port: {}", e))
-}
-
-pub fn find_available_port() -> Result<u16, String> {
-  use std::net::{TcpListener, SocketAddr};
-
-  // Try to find an available port starting from 8080
-  for port in 8080..=8999 {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    if TcpListener::bind(addr).is_ok() {
-      return Ok(port);
-    }
-  }
-
-  Err("No available port found in range 8080-8999".to_string())
-}
-
-pub async fn start_proxy_with_port(port: u16) -> Result<String, String> {
-  set_proxy_port(port)?;
-  start_proxy().await
-}
-
 pub async fn start_proxy() -> Result<String, String> {
   let mut state = PROXY_STATE
     .lock()
@@ -565,16 +454,9 @@ pub async fn start_proxy() -> Result<String, String> {
 
   // Check if user proxy domains are empty, if so, initialize with default domains
   let domains_to_use = {
-    let mut user_domains = USER_PROXY_DOMAINS
+    let user_domains = DEFAULT_PROXY_DOMAINS
       .lock()
       .map_err(|e| format!("Failed to lock user domains: {}", e))?;
-
-    if user_domains.is_empty() {
-      if let Ok(default_domains) = DEFAULT_PROXY_DOMAINS.lock() {
-        *user_domains = default_domains.clone();
-        tracing::info!("User proxy domains were empty, initialized with default domains");
-      }
-    }
 
     user_domains.clone()
   };
@@ -582,14 +464,8 @@ pub async fn start_proxy() -> Result<String, String> {
   // Log the proxy domains that will be used
   tracing::info!("Proxy starting with the following domains:");
   for (index, domain) in domains_to_use.iter().enumerate() {
-    tracing::info!("  {}. {}", index + 1, domain);
+    tracing::info!(" {}. {}", index + 1, domain);
   }
-
-  // // Blocked domains
-  // tracing::info!("Blocked domains:");
-  // if let Ok(blocked_domains) = DEFAULT_BLOCKED_DOMAINS.lock() {
-  //   tracing::info!("Blocked domains ({} total)", blocked_domains.len())
-  // }
 
   let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
@@ -640,115 +516,5 @@ pub async fn stop_proxy() -> Result<String, String> {
     Ok("Proxy stopped successfully".to_string())
   } else {
     Err("Proxy is not running".to_string())
-  }
-}
-
-pub fn check_proxy_status() -> Result<bool, String> {
-  Ok(is_proxy_running())
-}
-
-pub fn is_proxy_running() -> bool {
-  PROXY_STATE
-    .lock()
-    .map(|state| state.is_some())
-    .unwrap_or(false)
-}
-
-pub fn get_proxy_domains() -> Result<Vec<String>, String> {
-  DEFAULT_PROXY_DOMAINS
-    .lock()
-    .map(|domains| domains.clone())
-    .map_err(|e| format!("Failed to get default proxy domains: {}", e))
-}
-
-pub fn get_user_proxy_domains() -> Result<Vec<String>, String> {
-  USER_PROXY_DOMAINS
-    .lock()
-    .map(|domains| domains.clone())
-    .map_err(|e| format!("Failed to get user proxy domains: {}", e))
-}
-
-pub fn get_all_proxy_domains() -> Result<Vec<String>, String> {
-  let mut all_domains = Vec::new();
-
-  if let Ok(default_domains) = DEFAULT_PROXY_DOMAINS.lock() {
-    all_domains.extend(default_domains.clone());
-  }
-
-  if let Ok(user_domains) = USER_PROXY_DOMAINS.lock() {
-    all_domains.extend(user_domains.clone());
-  }
-
-  Ok(all_domains)
-}
-
-pub fn get_active_proxy_domains() -> Result<Vec<String>, String> {
-  USER_PROXY_DOMAINS
-    .lock()
-    .map(|domains| domains.clone())
-    .map_err(|e| format!("Failed to get active proxy domains: {}", e))
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct ProxyStatus {
-  pub is_running: bool,
-  pub port: u16,
-  pub active_domains: Vec<String>,
-  pub domains_count: usize,
-}
-
-pub fn get_proxy_status_with_domains() -> Result<ProxyStatus, String> {
-  let is_running = is_proxy_running();
-  let port = match PROXY_PORT.lock() {
-    Ok(port) => *port,
-    Err(e) => {
-      return Err(format!("Failed to lock PROXY_PORT: {}", e));
-    }
-  };
-
-  let active_domains = match USER_PROXY_DOMAINS.lock() {
-    Ok(domains) => domains.clone(),
-    Err(e) => {
-      tracing::error!("⚠️ Failed to lock USER_PROXY_DOMAINS: {}", e);
-      Vec::new()
-    }
-  };
-  
-  let domains_count = active_domains.len();
-
-  Ok(ProxyStatus {
-    is_running,
-    port,
-    active_domains,
-    domains_count,
-  })
-}
-
-pub fn initialize_user_domains_if_empty() -> Result<Vec<String>, String> {
-  let mut user_domains = USER_PROXY_DOMAINS
-    .lock()
-    .map_err(|e| format!("Failed to lock user domains: {}", e))?;
-
-  // If user domains are empty, initialize with default domains
-  if user_domains.is_empty() {
-    if let Ok(default_domains) = DEFAULT_PROXY_DOMAINS.lock() {
-      *user_domains = default_domains.clone();
-    }
-  }
-
-  Ok(user_domains.clone())
-}
-
-pub fn force_stop_proxy() -> Result<String, String> {
-  let mut state = PROXY_STATE
-    .lock()
-    .map_err(|e| format!("Failed to lock proxy state: {}", e))?;
-
-  if let Some(handle) = state.take() {
-    let _ = handle.shutdown_tx.send(());
-    disconnect_from_proxy();
-    Ok("Proxy force stopped successfully".to_string())
-  } else {
-    Ok("Proxy was not running".to_string())
   }
 }

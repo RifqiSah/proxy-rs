@@ -1,8 +1,10 @@
+#![recursion_limit = "512"]
+
 mod proxy;
 mod response;
 mod http_server;
 
-use tracing_appender::rolling;
+use chrono::Local;
 use tracing_subscriber::{fmt, layer::SubscriberExt as _, util::SubscriberInitExt as _, EnvFilter};
 
 #[cfg(windows)]
@@ -30,8 +32,13 @@ fn enable_ansi_support() {}
 async fn main() {
   enable_ansi_support();
 
-  let file_appender = rolling::daily("logs", "app.log");
-  let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+  let log_dir = "logs";
+  std::fs::create_dir_all(log_dir).unwrap();
+  let date = Local::now().format("%Y-%m-%d").to_string();
+  let log_file_path = format!("{}/app-{}.log", log_dir, date);
+
+  let file = std::fs::OpenOptions::new().create(true).write(true).append(true).open(log_file_path).unwrap();
+  let (non_blocking, guard) = tracing_appender::non_blocking(file);
 
   let env_filter = EnvFilter::try_from_default_env()
     .unwrap_or_else(|_| EnvFilter::new("proxy_rs=debug,hudsucker=warn"));
@@ -57,12 +64,12 @@ async fn main() {
     .init();
 
   let _ = proxy::start_proxy().await;
-  let _ = http_server::start_webserver().await;
+  // let _ = http_server::start_webserver().await;
 
   tokio::signal::ctrl_c().await.unwrap();
 
+  // let _ = http_server::stop_webserver().await;
   let _ = proxy::stop_proxy().await;
-  let _ = http_server::stop_webserver().await;
 
   std::mem::forget(guard);
 }
