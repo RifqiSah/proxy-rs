@@ -11,6 +11,7 @@ reqwest = { version = "0.11", features = ["json", "stream", "native-tls", "rustl
 futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+toml = "0.8"
 
 hudsucker = { version = "0.21", features = ["rcgen-ca", "rustls-client"], default-features = false }
 async-trait = "0.1"

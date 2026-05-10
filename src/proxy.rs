@@ -1,75 +1,40 @@
-use chrono::{Utc, Datelike};
-use once_cell::sync::Lazy;
-use tracing::instrument;
-use std::os::windows::process::CommandExt;
-use std::process::Command;
-use std::{path::PathBuf, str::FromStr, sync::Mutex};
-
-use hudsucker::{
-  async_trait::async_trait,
-  certificate_authority::RcgenAuthority,
-  hyper::{Body, Request, Response, StatusCode},
-  *,
-};
-use rcgen::{
-  date_time_ymd, BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose
-};
 
 use std::fs;
 use std::net::SocketAddr;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::str::FromStr;
+use std::sync::Mutex;
 
-use hudsucker::hyper::Uri;
-use rustls_pemfile as pemfile;
-
+use chrono::{Utc, Datelike};
+use hudsucker::{
+  async_trait::async_trait,
+  certificate_authority::RcgenAuthority,
+  hyper::{Body, Request, Response, StatusCode, Uri},
+  *,
+};
+use once_cell::sync::Lazy;
+use rcgen::{
+  date_time_ymd, BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
+};
 use registry::{Data, Hive, Security};
+use rustls_pemfile as pemfile;
+use tracing::instrument;
+
+use crate::config::{load_config, Config};
 
 static DATA_PATH: &str = "./data";
+static CONFIG_PATH: &str = "./config.toml";
 
 static PROXY_STATE: Lazy<Mutex<Option<ProxyHandle>>> = Lazy::new(|| Mutex::new(None));
-static PROXY_PORT: Lazy<Mutex<u16>> = Lazy::new(|| Mutex::new(8080));
 
-static DEFAULT_PROXY_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
-  Mutex::new(vec![
-    ".json".to_string(),
-    
-    "hoyoverse.com".to_string(),
-    "mihoyo.com".to_string(),
-    "yuanshen.com".to_string(),
-    "starrails.com".to_string(),
-    "bhsr.com".to_string(),
-    "bh3.com".to_string(),
-    "honkaiimpact3.com".to_string(),
-    "mob.com".to_string(),
-    "zenlesszonezero.com".to_string(),
-    "yuanshen.com:12401".to_string(),
-    "juequling.com".to_string(),
-    "hyg.com".to_string(),
-    "kurogame.com".to_string(),
-    "kurogame.net".to_string(),
-    "aki-game.net".to_string(),
-    "aki-game2.net".to_string(),
-    "hg-cdn.com".to_string(),
-    "gryphline.com".to_string(),
-    "dna-panstudio.com".to_string(),
-  ])
-});
+static CONFIG: Lazy<Config> = Lazy::new(|| load_config(CONFIG_PATH));
 
-static DEFAULT_BLOCKED_URLS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| {
-  Mutex::new(vec![
-    "/sdk/upload".to_string(),
-    "/sdk/dataUpload".to_string(),
-    "/common/h5log/log/batch".to_string(),
-    "/crash/dataUpload".to_string(),
-    "/crashdump/dataUpload".to_string(),
-    "/client/event/dataUpload".to_string(),
-    "/log/".to_string(),
-    "/h5log/".to_string(),
-    "/h5/upload".to_string(),
-    "/asm/dataUpload".to_string(),
-    "/sophon/dataUpload".to_string()
-  ])
-});
+static PROXY_PORT: Lazy<Mutex<u16>> = Lazy::new(|| { Mutex::new(CONFIG.proxy.port.unwrap_or(8080)) });
+static PROXY_DOMAINS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| { Mutex::new(CONFIG.proxy.domains.list.clone()) });
+static BLOCKED_URLS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| { Mutex::new(CONFIG.proxy.blocked_urls.list.clone()) });
 
 struct ProxyHandle {
   shutdown_tx: tokio::sync::oneshot::Sender<()>,
@@ -79,34 +44,18 @@ struct ProxyHandle {
 #[derive(Clone)]
 struct ProxyHandler;
 
-// Helper function to check if URI should be intercepted based on domain list
 fn should_intercept_uri(uri: &str) -> bool {
-  if let Ok(user_domains) = DEFAULT_PROXY_DOMAINS.lock() {
-    if !user_domains.is_empty() {
-      for domain in user_domains.iter() {
-        if uri.contains(domain) {
-          return true;
-        }
-      }
-    }
-  }
-
-  false
+  PROXY_DOMAINS
+    .lock()
+    .map(|domains| domains.iter().any(|d| uri.contains(d.as_str())))
+    .unwrap_or(false)
 }
 
-// Helper function to check if url is blocked or not
 fn should_blocked_url(uri: &str) -> bool {
-   if let Ok(blocked_urls) = DEFAULT_BLOCKED_URLS.lock() {
-    if !blocked_urls.is_empty() {
-      for domain in blocked_urls.iter() {
-        if uri.contains(domain) {
-          return true;
-        }
-      }
-    }
-  }
-
-  false
+  BLOCKED_URLS
+    .lock()
+    .map(|blocked| blocked.iter().any(|b| uri.contains(b.as_str())))
+    .unwrap_or(false)
 }
 
 #[async_trait]
@@ -133,7 +82,10 @@ impl HttpHandler for ProxyHandler {
       } else {
         let original_header = req.headers();
 
-        // check if blocked
+        // =====
+        // Blocked url handling
+        // =====
+        
         if should_blocked_url(&original_uri) {
           tracing::error!("BLOCKED! {} {} {:?}", method, original_uri, original_header);
 
@@ -213,15 +165,14 @@ impl HttpHandler for ProxyHandler {
 
   async fn handle_response(
     &mut self,
-    _context: &HttpContext,
+    _ctx: &HttpContext,
     response: Response<Body>,
   ) -> Response<Body> {
     response
   }
 
-  async fn should_intercept(&mut self, _ctx: &HttpContext, _req: &Request<Body>) -> bool {
-    let uri = _req.uri().to_string();
-    should_intercept_uri(&uri)
+  async fn should_intercept(&mut self, _ctx: &HttpContext, req: &Request<Body>) -> bool {
+    should_intercept_uri(&req.uri().to_string())
   }
 }
 
@@ -240,53 +191,36 @@ pub async fn create_proxy_internal(
   let pk_path = cert_path.join("private.key");
   let ca_path = cert_path.join("cert.crt");
 
-  // Get the certificate and private key.
-  let mut private_key_bytes: &[u8] = &match fs::read(&pk_path) {
-    Ok(b) => b,
-    Err(e) => {
-      // Try regenerating the CA stuff and read it again. If that doesn't work, quit.
-      tracing::warn!("Encountered {}. Regenerating CA cert and retrying...", e);
-
-      let data_path = DATA_PATH;
-      generate_ca_files(&PathBuf::from(data_path));
-
-      fs::read(&pk_path).expect("Could not read private key")
-    }
+  let read_or_regen = |path: &PathBuf, label: &str| -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|e| {
+      tracing::warn!("Encountered {} reading {}. Regenerating CA cert...", e, label);
+      generate_ca_files(&PathBuf::from(DATA_PATH));
+      fs::read(path).unwrap_or_else(|e| panic!("Could not read {} after regeneration: {}", label, e))
+    })
   };
 
-  let mut ca_cert_bytes: &[u8] = &match fs::read(&ca_path) {
-    Ok(b) => b,
-    Err(e) => {
-      // Try regenerating the CA stuff and read it again. If that doesn't work, quit.
-      tracing::warn!("Encountered {}. Regenerating CA cert and retrying...", e);
+  let pk_bytes = read_or_regen(&pk_path, "private key");
+  let ca_bytes = read_or_regen(&ca_path, "certificate");
 
-      let data_path = DATA_PATH;
-      generate_ca_files(&PathBuf::from(data_path));
+  let private_key = rustls::PrivateKey(
+    pemfile::pkcs8_private_keys(&mut pk_bytes.as_slice())
+      .expect("Failed to parse private key")
+      .into_iter()
+      .next()
+      .expect("No private key found"),
+  );
 
-      fs::read(&ca_path).expect("Could not read certificate")
-    }
-  };
+  let ca_cert = rustls::Certificate(
+    pemfile::certs(&mut ca_bytes.as_slice())
+      .expect("Failed to parse CA certificate")
+      .into_iter()
+      .next()
+      .expect("No certificate found"),
+  );
 
-  // Parse the private key and certificate.
-  let private_key_der = pemfile::pkcs8_private_keys(&mut private_key_bytes)
-    .expect("Failed to parse private key")
-    .into_iter()
-    .next()
-    .expect("No private key found");
-  let private_key = rustls::PrivateKey(private_key_der);
-
-  let ca_cert_der = pemfile::certs(&mut ca_cert_bytes)
-    .expect("Failed to parse CA certificate")
-    .into_iter()
-    .next()
-    .expect("No certificate found");
-  let ca_cert = rustls::Certificate(ca_cert_der);
-
-  // Create the certificate authority.
   let authority = RcgenAuthority::new(private_key, ca_cert, 1_000)
     .expect("Failed to create Certificate Authority");
 
-  // Create an instance of the proxy.
   let proxy = ProxyBuilder::new()
     .with_addr(SocketAddr::from(([0, 0, 0, 0], proxy_port)))
     .with_rustls_client()
@@ -294,70 +228,36 @@ pub async fn create_proxy_internal(
     .with_http_handler(ProxyHandler)
     .build();
 
-  // Start the proxy.
-  let shutdown_signal = async {
-    shutdown_rx.await.ok();
-  };
-
-  proxy.start(shutdown_signal).await.ok();
+  proxy.start(async { shutdown_rx.await.ok(); }).await.ok();
 }
 
 pub fn connect_to_proxy(proxy_port: u16) -> Result<(), String> {
-  // Create 'ProxyServer' string.
-  let server_string: String = format!(
-    "http=127.0.0.1:{};https=127.0.0.1:{}",
-    proxy_port, proxy_port
-  );
+  let server_string = format!("http=127.0.0.1:{};https=127.0.0.1:{}", proxy_port, proxy_port);
 
-  // Fetch the 'Internet Settings' registry key.
   let settings = Hive::CurrentUser
-    .open(
-      r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-      // Only write should be needed but too many cases of Culti not being able to read/write proxy settings
-      Security::AllAccess,
-    )
-    .unwrap();
+    .open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings", Security::AllAccess)
+    .map_err(|e| format!("Failed to open Internet Settings registry key: {}", e))?;
 
-  // Set registry values.
-  if let Err(e) = settings.set_value("ProxyServer", &Data::String(server_string.parse().map_err(|e| format!("Failed to parse server string: {}", e))?)) {
-    return Err(format!("Failed to set ProxyServer registry value: {}", e));
-  }
+  settings
+    .set_value("ProxyServer", &Data::String(server_string.parse().map_err(|e| format!("Failed to parse server string: {}", e))?))
+    .map_err(|e| format!("Failed to set ProxyServer: {}", e))?;
 
-  if let Err(e) = settings.set_value("ProxyEnable", &Data::U32(1)) {
-    return Err(format!("Failed to set ProxyEnable registry value: {}", e));
-  }
+  settings
+    .set_value("ProxyEnable", &Data::U32(1))
+    .map_err(|e| format!("Failed to set ProxyEnable: {}", e))?;
 
-  // Display the proxy domains being used
-  if let Ok(user_domains) = DEFAULT_PROXY_DOMAINS.lock() {
-    tracing::info!("Connected to the proxy on port {}.", proxy_port);
-    tracing::info!("Active proxy domains ({} total):", user_domains.len());
-  } else {
-    tracing::info!("Connected to the proxy.");
-  }
+  tracing::info!("Connected to proxy on port {}.", proxy_port);
 
   Ok(())
 }
 
 pub fn disconnect_from_proxy() {
-  // Fetch the 'Internet Settings' registry key with error handling
-  match Hive::CurrentUser.open(
-    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-    Security::AllAccess,
-  ) {
-    Ok(settings) => {
-      // Set registry values with error handling
-      match settings.set_value("ProxyEnable", &Data::U32(0)) {
-        Ok(_) => {
-          tracing::info!("Disconnected from proxy.");
-        }
-        Err(e) => {
-          tracing::error!("⚠️ Failed to disable proxy in registry: {}", e);
-        }
-      }
-    }
-    Err(e) => {
-      tracing::error!("⚠️ Failed to open Internet Settings registry key: {}", e);
-    }
+  match Hive::CurrentUser.open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings", Security::AllAccess) {
+    Ok(settings) => match settings.set_value("ProxyEnable", &Data::U32(0)) {
+      Ok(_) => tracing::info!("Disconnected from proxy."),
+      Err(e) => tracing::error!("Failed to disable proxy: {}", e),
+    },
+    Err(e) => tracing::error!("Failed to open Internet Settings registry key: {}", e),
   }
 }
 
@@ -365,15 +265,12 @@ pub fn generate_ca_files(path: &Path) {
   let mut params = CertificateParams::default();
   let mut details = DistinguishedName::new();
 
-  // Set certificate details.
   details.push(DnType::CommonName, "InformatePS");
   details.push(DnType::OrganizationName, "Informate");
   details.push(DnType::CountryName, "ID");
   details.push(DnType::LocalityName, "ID");
 
-  // Set details in the parameter.
   params.distinguished_name = details;
-  // Set other properties.
   params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
   params.key_usages = vec![
     KeyUsagePurpose::DigitalSignature,
@@ -381,52 +278,32 @@ pub fn generate_ca_files(path: &Path) {
     KeyUsagePurpose::CrlSign,
   ];
 
-  // Set valid period
   let now = Utc::now();
   params.not_before = date_time_ymd(now.year(), now.month() as u8, now.day() as u8);
   params.not_after = date_time_ymd(now.year() + 10, now.month() as u8, now.day() as u8);
 
-  // Create certificate.
   let key_pair = KeyPair::generate().unwrap();
   let cert = params.self_signed(&key_pair).unwrap();
-  let cert_crt = cert.pem();
-  let private_key = key_pair.serialize_pem();
 
-  // Make certificate directory.
   let cert_dir = path.join("ca");
-  match fs::create_dir_all(&cert_dir) {
-    Ok(_) => {}
-    Err(e) => {
-      tracing::error!("{}", e);
-    }
-  };
+  if let Err(e) = fs::create_dir_all(&cert_dir) {
+    tracing::error!("Failed to create cert dir: {}", e);
+    return;
+  }
 
-  // Write the certificate to a file.
   let cert_path = cert_dir.join("cert.crt");
-  match fs::write(&cert_path, cert_crt) {
-    Ok(_) => tracing::info!("Wrote certificate to {}", cert_path.to_str().unwrap()),
-    Err(e) => tracing::error!(
-      "Error writing certificate to {}: {}",
-      cert_path.to_str().unwrap(),
-      e
-    ),
+  let key_path = cert_dir.join("private.key");
+
+  match fs::write(&cert_path, cert.pem()) {
+    Ok(_) => tracing::info!("Wrote certificate to {}", cert_path.display()),
+    Err(e) => tracing::error!("Error writing certificate: {}", e),
   }
 
-  // Write the private key to a file.
-  let private_key_path = cert_dir.join("private.key");
-  match fs::write(&private_key_path, private_key) {
-    Ok(_) => tracing::info!(
-      "Wrote private key to {}",
-      private_key_path.to_str().unwrap()
-    ),
-    Err(e) => tracing::error!(
-      "Error writing private key to {}: {}",
-      private_key_path.to_str().unwrap(),
-      e
-    ),
+  match fs::write(&key_path, key_pair.serialize_pem()) {
+    Ok(_) => tracing::info!("Wrote private key to {}", key_path.display()),
+    Err(e) => tracing::error!("Error writing private key: {}", e),
   }
 
-  // Install certificate into the system's Root CA store.
   install_ca_files(&cert_path);
 }
 
@@ -436,15 +313,19 @@ pub fn install_ca_files(cert_path: &Path) {
     .output()
     .expect("Failed to install certificate");
 
-  tracing::info!("Installed certificate: {}", cert_path.to_string_lossy());
+  tracing::info!("Installed certificate: {}", cert_path.display());
 }
 
 pub async fn start_proxy() -> Result<String, String> {
+  let _ = &*CONFIG;
+  let _ = &*PROXY_DOMAINS;
+  let _ = &*BLOCKED_URLS;
+  let _ = &*PROXY_PORT;
+
   let mut state = PROXY_STATE
     .lock()
     .map_err(|e| format!("Failed to lock proxy state: {}", e))?;
 
-  // If proxy is already running, stop it first
   if let Some(handle) = state.take() {
     let _ = handle.shutdown_tx.send(());
     let _ = handle.join_handle.await;
@@ -452,69 +333,40 @@ pub async fn start_proxy() -> Result<String, String> {
     disconnect_from_proxy();
   }
 
-  // Check if user proxy domains are empty, if so, initialize with default domains
-  let domains_to_use = {
-    let user_domains = DEFAULT_PROXY_DOMAINS
-      .lock()
-      .map_err(|e| format!("Failed to lock user domains: {}", e))?;
+  let proxy_port = *PROXY_PORT
+    .lock()
+    .map_err(|e| format!("Failed to lock proxy port: {}", e))?;
 
-    user_domains.clone()
-  };
-
-  // Log the proxy domains that will be used
-  tracing::info!("Proxy starting with the following domains:");
-  for (index, domain) in domains_to_use.iter().enumerate() {
-    tracing::info!(" {}. {}", index + 1, domain);
-  }
-
+  let cert_path = PathBuf::from(DATA_PATH).join("ca").to_string_lossy().to_string();
   let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
-  let data_path = DATA_PATH;
-  let cert_path = PathBuf::from(data_path)
-    .join("ca")
-    .to_string_lossy()
-    .to_string();
-
-  let proxy_port = match PROXY_PORT.lock() {
-    Ok(port) => *port,
-    Err(e) => {
-      return Err(format!("Failed to lock PROXY_PORT: {}", e));
-    }
-  };
-
   let join_handle = tokio::spawn(async move {
-    let _ = create_proxy_internal(proxy_port, cert_path, shutdown_rx).await;
+    create_proxy_internal(proxy_port, cert_path, shutdown_rx).await;
   });
 
-  *state = Some(ProxyHandle {
-    shutdown_tx,
-    join_handle,
-  });
-  
-  // Re-establish proxy connection after starting
-  if let Err(e) = connect_to_proxy(proxy_port) {
-    tracing::error!("⚠️ Failed to connect to proxy: {}", e);
-  }
+  *state = Some(ProxyHandle { shutdown_tx, join_handle });
 
-  Ok(format!("Proxy started successfully on port {} with {} domains configured", proxy_port, domains_to_use.len()))
+  connect_to_proxy(proxy_port).map_err(|e| {
+    tracing::error!("Failed to connect to proxy: {}", e);
+    e
+  })?;
+
+  Ok(format!("Proxy started on port {}", proxy_port))
 }
 
 pub async fn stop_proxy() -> Result<String, String> {
-  let handle = {
-    let mut state = PROXY_STATE
-      .lock()
-      .map_err(|e| format!("Failed to lock proxy state: {}", e))?;
+  let handle = PROXY_STATE
+    .lock()
+    .map_err(|e| format!("Failed to lock proxy state: {}", e))?
+    .take();
 
-    state.take()
-  };
-  
-  if let Some(handle) = handle {
-    let _ = handle.shutdown_tx.send(());
-    let _ = handle.join_handle.await;
-    
-    disconnect_from_proxy();
-    Ok("Proxy stopped successfully".to_string())
-  } else {
-    Err("Proxy is not running".to_string())
+  match handle {
+    Some(h) => {
+      let _ = h.shutdown_tx.send(());
+      let _ = h.join_handle.await;
+      disconnect_from_proxy();
+      Ok("Proxy stopped successfully".to_string())
+    }
+    None => Err("Proxy is not running".to_string()),
   }
 }

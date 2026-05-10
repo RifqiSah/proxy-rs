@@ -1,5 +1,6 @@
 #![recursion_limit = "512"]
 
+mod config;
 mod proxy;
 mod response;
 mod http_server;
