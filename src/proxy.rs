@@ -74,7 +74,7 @@ impl HttpHandler for ProxyHandler {
     let method = req.method().clone();
     let original_uri = req.uri().to_string();
     
-    if should_intercept_uri(&original_uri) {
+    if should_intercept_uri(&original_uri) || CONFIG.proxy.bypass == true {
       // Handle CONNECTs
       if method == "CONNECT" {
         let builder = Response::builder()

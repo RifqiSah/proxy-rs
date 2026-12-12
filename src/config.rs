@@ -11,6 +11,7 @@ pub struct Config {
 pub struct ProxyConfig {
   #[allow(dead_code)]
   pub port: Option<u16>,
+  pub bypass: bool,
   pub domains: DomainConfig,
   pub blocked_urls: BlockedUrlConfig,
 }
@@ -29,6 +30,7 @@ fn default_config() -> Config {
   Config {
     proxy: ProxyConfig {
       port: Some(8080),
+      bypass: false,
       domains: DomainConfig {
         list: vec![
           ".json".to_string(),
@@ -56,6 +58,11 @@ pub fn load_config(file: &str) -> Config {
     Ok(cfg) => {
       tracing::debug!("Config loaded from '{}'", file);
       tracing::debug!("{:?}\n", cfg);
+
+      if cfg.proxy.bypass == true {
+        tracing::warn!("BYPASS MODE ACTIVE!")
+      }
+
       cfg
     }
     Err(e) => {
