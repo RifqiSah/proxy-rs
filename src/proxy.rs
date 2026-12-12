@@ -12,7 +12,7 @@ use chrono::{Utc, Datelike};
 use hudsucker::{
   async_trait::async_trait,
   certificate_authority::RcgenAuthority,
-  hyper::{Body, Request, Response, StatusCode, Uri},
+  hyper::{body::to_bytes, Body, Request, Response, StatusCode, Uri},
   *,
 };
 use once_cell::sync::Lazy;
@@ -66,7 +66,7 @@ impl HttpHandler for ProxyHandler {
     _ctx: &HttpContext,
     mut req: Request<Body>,
   ) -> RequestOrResponse {
-    let method = req.method().as_str();
+    let method = req.method().clone();
     let original_uri = req.uri().to_string();
     
     if should_intercept_uri(&original_uri) {
@@ -80,8 +80,21 @@ impl HttpHandler for ProxyHandler {
         // Respond to CONNECT
         *res.body()
       } else {
-        let original_header = req.headers();
+        let original_header = req.headers().clone();
 
+        let body = std::mem::take(req.body_mut());
+        let original_body = match to_bytes(body).await {
+          Ok(bytes) => {
+            let body_string = String::from_utf8_lossy(&bytes).to_string();
+            *req.body_mut() = Body::from(bytes);
+            Some(body_string)
+          }
+          Err(err) => {
+            eprintln!("Failed to read request body: {}", err);
+            None
+          }
+        };
+        
         // =====
         // Blocked url handling
         // =====
@@ -155,7 +168,7 @@ impl HttpHandler for ProxyHandler {
         *req.uri_mut() = new_uri;
         */
 
-        tracing::info!("{} {} {:?}", method, original_uri, original_header);
+        tracing::info!("{} {} {:?} {:?}", method, original_uri, original_header, original_body);
         *req.uri_mut() = Uri::from_str(format!("{}", original_uri).as_str()).unwrap();
       }
     }
@@ -166,8 +179,23 @@ impl HttpHandler for ProxyHandler {
   async fn handle_response(
     &mut self,
     _ctx: &HttpContext,
-    response: Response<Body>,
+    mut response: Response<Body>,
   ) -> Response<Body> {
+    let status = response.status();
+    let headers = response.headers().clone();
+
+    let body = std::mem::take(response.body_mut());
+    match to_bytes(body).await {
+        Ok(bytes) => {
+            let body_string = String::from_utf8_lossy(&bytes).to_string();
+            tracing::info!("RESPONSE {} {:?} {:?}", status, headers, body_string);
+            *response.body_mut() = Body::from(bytes);
+        }
+        Err(err) => {
+            eprintln!("Failed to read response body: {}", err);
+        }
+    }
+
     response
   }
 
