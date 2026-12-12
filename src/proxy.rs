@@ -41,8 +41,10 @@ struct ProxyHandle {
   join_handle: tokio::task::JoinHandle<()>,
 }
 
-#[derive(Clone)]
-struct ProxyHandler;
+#[derive(Clone, Default)]
+struct ProxyHandler {
+  request_id: Option<uuid::Uuid>,
+}
 
 fn should_intercept_uri(uri: &str) -> bool {
   PROXY_DOMAINS
@@ -66,6 +68,9 @@ impl HttpHandler for ProxyHandler {
     _ctx: &HttpContext,
     mut req: Request<Body>,
   ) -> RequestOrResponse {
+    let request_id = uuid::Uuid::new_v4();
+    self.request_id = Some(request_id);
+
     let method = req.method().clone();
     let original_uri = req.uri().to_string();
     
@@ -168,7 +173,7 @@ impl HttpHandler for ProxyHandler {
         *req.uri_mut() = new_uri;
         */
 
-        tracing::info!("{} {} {:?} {:?}", method, original_uri, original_header, original_body);
+        tracing::info!("[{request_id}] {method} {original_uri} {original_header:?} {original_body:?}");
         *req.uri_mut() = Uri::from_str(format!("{}", original_uri).as_str()).unwrap();
       }
     }
@@ -176,24 +181,29 @@ impl HttpHandler for ProxyHandler {
     req.into()
   }
 
+  #[instrument(skip_all, fields())]
   async fn handle_response(
     &mut self,
     _ctx: &HttpContext,
     mut response: Response<Body>,
   ) -> Response<Body> {
+    let request_id = self.request_id
+      .map(|id| id.to_string())
+      .unwrap_or_else(|| "unknown".to_string());
+
     let status = response.status();
     let headers = response.headers().clone();
 
     let body = std::mem::take(response.body_mut());
     match to_bytes(body).await {
-        Ok(bytes) => {
-            let body_string = String::from_utf8_lossy(&bytes).to_string();
-            tracing::info!("RESPONSE {} {:?} {:?}", status, headers, body_string);
-            *response.body_mut() = Body::from(bytes);
-        }
-        Err(err) => {
-            eprintln!("Failed to read response body: {}", err);
-        }
+      Ok(bytes) => {
+        let body_string = String::from_utf8_lossy(&bytes).to_string();
+        tracing::info!("[{request_id}] RES {status} {headers:?} {body_string:?}");
+        *response.body_mut() = Body::from(bytes);
+      }
+      Err(err) => {
+        eprintln!("Failed to read response body: {}", err);
+      }
     }
 
     response
@@ -253,7 +263,7 @@ pub async fn create_proxy_internal(
     .with_addr(SocketAddr::from(([0, 0, 0, 0], proxy_port)))
     .with_rustls_client()
     .with_ca(authority)
-    .with_http_handler(ProxyHandler)
+    .with_http_handler(ProxyHandler::default())
     .build();
 
   proxy.start(async { shutdown_rx.await.ok(); }).await.ok();
